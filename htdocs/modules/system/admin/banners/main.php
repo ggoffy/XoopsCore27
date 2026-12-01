@@ -187,15 +187,24 @@ switch ($op) {
         $obj->setVar('contact', Request::getString('contact', ''));
         $obj->setVar('email', Request::getEmail('email', ''));
         $obj->setVar('login', Request::getString('login', ''));
-        $newPasswd = trim(Request::getString('passwd', ''));
+        // Stored as typed, like account passwords; banners.php also tries the
+        // trimmed, markup-stripped form older saves stored.
+        $newPasswd = Request::getVar('passwd', '', 'POST', 'string', Request::MASK_ALLOW_RAW | Request::MASK_NO_TRIM);
+        $newPasswd = is_string($newPasswd) ? $newPasswd : '';
+        xoops_load('XoopsUserUtility');
+        $problem = XoopsUserUtility::passwordProblem($newPasswd);
+        if ('' !== $problem) {
+            // password_hash() refuses a NUL byte.
+            redirect_header('admin.php?fct=banners', 3, $problem);
+        }
         if ($newPasswd !== '') {
             $hashedPasswd = password_hash($newPasswd, PASSWORD_DEFAULT);
             // Check column width before storing hash to avoid truncation
             $table  = $xoopsDB->prefix('bannerclient');
-            $sql    = "SELECT CHARACTER_MAXIMUM_LENGTH FROM `information_schema`.`COLUMNS`"
-                    . " WHERE `TABLE_SCHEMA` = DATABASE()"
-                    . " AND `TABLE_NAME` = " . $xoopsDB->quote($table)
-                    . " AND `COLUMN_NAME` = 'passwd' LIMIT 1";
+            $sql    = 'SELECT CHARACTER_MAXIMUM_LENGTH FROM `information_schema`.`COLUMNS`'
+                      . ' WHERE `TABLE_SCHEMA` = DATABASE()'
+                      . ' AND `TABLE_NAME` = ' . $xoopsDB->quote($table)
+                      . " AND `COLUMN_NAME` = 'passwd' LIMIT 1";
             $colResult = $xoopsDB->query($sql);
             $colLen = 0;
             if ($xoopsDB->isResultSet($colResult) && $colResult instanceof \mysqli_result) {

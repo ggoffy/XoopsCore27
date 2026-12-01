@@ -11,6 +11,8 @@
 
 namespace Xoops\Upgrade;
 
+defined('XOOPS_ROOT_PATH') || exit('Restricted access');
+
 use SplFileInfo;
 
 /**
@@ -27,11 +29,6 @@ use SplFileInfo;
  */
 class Smarty4TemplateRepair extends ScannerProcess
 {
-    /**
-     * @var int count of changes made
-     */
-    protected $count = 0;
-
     /**
      * @var array regex patterns
      */
@@ -291,11 +288,15 @@ class Smarty4TemplateRepair extends ScannerProcess
         }
 
         /** get and sanitize $filename used for error messages */
-        $filename = str_replace(XOOPS_ROOT_PATH, '', $fileInfo->getPathname());
+        $filename = self::relativeToRoot($fileInfo->getPathname());
 
-        $length = $fileInfo->getSize();
-        $file = $fileInfo->openFile('r+');
-        $lines = $file->fread($length);
+        // Resolve a link once, so the read and the replacement below work on the
+        // same file. A path that does not resolve is read as given and fails there.
+        $pathname = realpath($fileInfo->getPathname()) ?: $fileInfo->getPathname();
+        $lines    = self::readContents($pathname, $filename);
+        if (false === $lines || '' === $lines) {
+            return; // unreadable (already reported), or empty: nothing to repair
+        }
 
         $count = 0;
         $updatedLines = preg_replace(
@@ -315,14 +316,9 @@ class Smarty4TemplateRepair extends ScannerProcess
         $updatedLines = $this->fixForeachVarnames($updatedLines, $varnameCount);
         $count += $varnameCount;
 
-        /* rewrite if changes were made */
-        if ($count !== 0) {
-            $file->fseek(0);
-            $file->ftruncate(0);
-            $result = $file->fwrite($updatedLines);
-            if ($result === false) {
-                trigger_error(sprintf('Error writing file: %s', $filename), E_USER_WARNING);
-            }
+        // Rewrite if changes were made. A write that fails leaves the original
+        // template as it was, and the file is not reported as repaired.
+        if ($count !== 0 && self::replaceContents($pathname, $filename, $updatedLines)) {
             $output->outputIssue($output->makeOutputIssue($filename, $count));
         }
     }

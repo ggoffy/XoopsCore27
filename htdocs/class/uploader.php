@@ -133,7 +133,7 @@ class XoopsMediaUploader
         14 => 'iff',
         15 => 'wbmp',
         16 => 'xbm',
-        17 => 'webp',
+        IMAGETYPE_WEBP => 'webp',
     ];
     public $randomFilename  = false;
 
@@ -474,7 +474,7 @@ class XoopsMediaUploader
     public function _copyFile($chmod)
     {
         $matched = [];
-        if (!preg_match("/\.([a-zA-Z0-9]+)$/", $this->mediaName, $matched)) {
+        if (!preg_match('/\.([a-zA-Z0-9]+)$/', $this->mediaName, $matched)) {
             $this->setErrors(_ER_UP_INVALIDFILENAME);
             return false;
         }
@@ -489,7 +489,7 @@ class XoopsMediaUploader
 
         $this->savedFileName = iconv('UTF-8', 'ASCII//TRANSLIT', $this->savedFileName);
         $this->savedFileName = preg_replace('!\s+!', '_', $this->savedFileName);
-        $this->savedFileName = preg_replace("/[^a-zA-Z0-9\._-]/", '', $this->savedFileName);
+        $this->savedFileName = preg_replace('/[^a-zA-Z0-9\._-]/', '', $this->savedFileName);
         // Once more on the final name: stripping characters can join a new
         // inner extension (shell.p#hp.jpg is now shell.php.jpg).
         $this->savedFileName = $this->sanitizeExtensionsIn((string) $this->savedFileName);
@@ -514,7 +514,7 @@ class XoopsMediaUploader
         $ext = strtolower(substr(strrchr($this->savedDestination, '.'), 1));
         if (in_array($ext, $this->imageExtensions)) {
             $info = getimagesize($this->savedDestination);
-            if ($info === false || $this->imageExtensions[(int) $info[2]] != $ext) {
+            if ($info === false || ($this->imageExtensions[(int) $info[2]] ?? null) !== $ext) {
                 $this->setErrors(_ER_UP_SUSPICIOUSREFUSED);
                 unlink($this->savedDestination);
                 return false;

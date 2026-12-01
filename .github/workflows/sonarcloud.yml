@@ -37,6 +37,6 @@ jobs:
       # Note: Coverage is handled separately by ci.yml; this workflow focuses on static analysis
       - name: SonarCloud Scan
         if: env.SONAR_TOKEN != ''
-        uses: SonarSource/sonarqube-scan-action@4d1dc0c91ee400dcf8a6dddf2f705ac36542e304 # v7
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v7
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

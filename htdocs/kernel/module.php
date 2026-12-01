@@ -305,6 +305,17 @@ class XoopsModule extends XoopsObject
     public function loadInfo($dirname, $verbose = true)
     {
         static $modVersions;
+        $dirname = (string) $dirname;
+        // No folder has a NUL byte in its name, and PHP 8.6 file checks throw
+        // on one. Checked before basename(), which would drop a NUL in a
+        // leading path segment.
+        if (str_contains($dirname, "\0")) {
+            if (false !== (bool) $verbose) {
+                echo 'Module File Not Found!';
+            }
+
+            return false;
+        }
         $dirname = basename($dirname);
         if (isset($modVersions[$dirname])) {
             $this->modinfo = $modVersions[$dirname];
@@ -889,7 +900,7 @@ class XoopsModuleHandler extends XoopsObjectHandler
         if (self::$hasShowInMenu !== null) {
             return self::$hasShowInMenu;
         }
-        $check = $db->query("SHOW COLUMNS FROM " . $db->prefix('modules') . " LIKE 'show_in_menu'");
+        $check = $db->query('SHOW COLUMNS FROM ' . $db->prefix('modules') . " LIKE 'show_in_menu'");
         self::$hasShowInMenu = $db->isResultSet($check) && ($check instanceof \mysqli_result) && false !== $db->fetchArray($check);
         return self::$hasShowInMenu;
     }

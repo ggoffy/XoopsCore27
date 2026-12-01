@@ -31,10 +31,17 @@ use Xoops\Helpers\Contracts\CacheInterface;
  * 3. File-based cache (always available)
  *
  * The file cache stores serialized data with expiration timestamps
- * in XOOPS_VAR_PATH/caches/xmf/ (or system temp directory).
+ * in XOOPS_VAR_PATH/caches/xmf/ (or a per-user system temp directory).
+ *
+ * Cache scalars and arrays. On the XoopsCache and file backends an object comes
+ * back as __PHP_Incomplete_Class, because cached data is unserialized without
+ * classes; only the APCu backend returns objects intact.
  */
 class XoopsCacheAdapter implements CacheInterface
 {
+    /** Starts every native-cache entry this adapter writes; base64(serialize($value)) follows. */
+    private const NATIVE_TAG = 'xmf1:';
+
     public function __construct(
         private readonly string $prefix = 'xmf_',
     ) {}
@@ -44,18 +51,7 @@ class XoopsCacheAdapter implements CacheInterface
         $prefixed = $this->prefix . $key;
 
         if (class_exists('XoopsCache', false)) {
-            $payload = \XoopsCache::read($prefixed);
-
-            if (
-                $payload === false
-                || !is_array($payload)
-                || !array_key_exists('value', $payload)
-                || ($payload['__xmf_hit'] ?? false) !== true
-            ) {
-                return null;
-            }
-
-            return $payload['value'];
+            return $this->decodeNative(\XoopsCache::read($prefixed));
         }
 
         if ($this->apcuAvailable()) {
@@ -72,7 +68,7 @@ class XoopsCacheAdapter implements CacheInterface
         $prefixed = $this->prefix . $key;
 
         if (class_exists('XoopsCache', false)) {
-            return \XoopsCache::write($prefixed, ['__xmf_hit' => true, 'value' => $value], $ttl);
+            return \XoopsCache::write($prefixed, self::NATIVE_TAG . base64_encode(serialize($value)), $ttl);
         }
 
         if ($this->apcuAvailable()) {
@@ -97,10 +93,15 @@ class XoopsCacheAdapter implements CacheInterface
         return $this->fileForget($prefixed);
     }
 
+    /**
+     * Clears the whole backing store, not only this adapter's prefixed keys: the
+     * shared XoopsCache or APCu cache, or the fallback cache directory.
+     */
     public function flush(): bool
     {
         if (class_exists('XoopsCache', false)) {
-            return \XoopsCache::clear();
+            // clear() is an instance method on the core class; read/write/delete are static.
+            return \XoopsCache::getInstance()->clear();
         }
 
         if ($this->apcuAvailable()) {
@@ -108,6 +109,48 @@ class XoopsCacheAdapter implements CacheInterface
         }
 
         return $this->fileFlush();
+    }
+
+    /**
+     * The core file engine runs stripslashes() over every element of a cached
+     * array, turning each scalar into a string, so the value travels as one
+     * base64 string, which every engine returns unchanged. Anything else (another
+     * writer's entry, the array shape of 1.1.1 and earlier, damaged data) is a miss.
+     */
+    private function decodeNative(mixed $payload): mixed
+    {
+        if (!is_string($payload) || !str_starts_with($payload, self::NATIVE_TAG)) {
+            return null;
+        }
+
+        $serialized = base64_decode(substr($payload, strlen(self::NATIVE_TAG)), true);
+
+        if ($serialized === false) {
+            return null;
+        }
+
+        // Same rule as the file fallback: cached data never instantiates objects. A
+        // damaged entry is a miss, not a warning on the page, and so is any entry
+        // unserialize() complains about, because it can still return a value then
+        // (an integer clamped to PHP_INT_MAX, a prefix with trailing bytes ignored).
+        $damaged = false;
+        set_error_handler(static function () use (&$damaged): bool {
+            $damaged = true;
+
+            return true;
+        }, E_WARNING | E_NOTICE);
+
+        try {
+            $value = unserialize($serialized, ['allowed_classes' => false]);
+        } finally {
+            restore_error_handler();
+        }
+
+        if ($damaged || ($value === false && $serialized !== serialize(false))) {
+            return null;
+        }
+
+        return $value;
     }
 
     public function has(string $key): bool
@@ -144,7 +187,13 @@ class XoopsCacheAdapter implements CacheInterface
 
     private function fileGet(string $key): mixed
     {
-        $file = $this->cacheFilePath($key);
+        $dir = $this->cacheDir();
+
+        if ($dir === null) {
+            return null;
+        }
+
+        $file = $this->cacheFilePath($dir, $key);
 
         if (!file_exists($file)) {
             return null;
@@ -174,24 +223,51 @@ class XoopsCacheAdapter implements CacheInterface
 
     private function fileSet(string $key, mixed $value, int $ttl): bool
     {
-        $file = $this->cacheFilePath($key);
-        $dir = dirname($file);
+        $dir = $this->cacheDir();
+
+        if ($dir === null) {
+            return false;
+        }
 
         if (!is_dir($dir)) {
             @mkdir($dir, 0755, true);
         }
 
-        $data = [
+        $payload = serialize([
             'value' => $value,
             'expires' => $ttl > 0 ? time() + $ttl : 0,
-        ];
+        ]);
 
-        return @file_put_contents($file, serialize($data), LOCK_EX) !== false;
+        // Write a freshly, exclusively created file and rename it over the entry:
+        // rename() replaces whatever sits at the entry name, a symlink included,
+        // instead of writing through it the way file_put_contents() would.
+        $tmp = $dir . '/' . bin2hex(random_bytes(8)) . '.tmp';
+        $handle = @fopen($tmp, 'xb');
+
+        if ($handle === false) {
+            return false;
+        }
+
+        $written = fwrite($handle, $payload) === strlen($payload);
+
+        if (fclose($handle) && $written && @rename($tmp, $this->cacheFilePath($dir, $key))) {
+            return true;
+        }
+
+        @unlink($tmp);
+
+        return false;
     }
 
     private function fileForget(string $key): bool
     {
-        $file = $this->cacheFilePath($key);
+        $dir = $this->cacheDir();
+
+        if ($dir === null) {
+            return true;
+        }
+
+        $file = $this->cacheFilePath($dir, $key);
 
         if (file_exists($file)) {
             return @unlink($file);
@@ -204,7 +280,7 @@ class XoopsCacheAdapter implements CacheInterface
     {
         $dir = $this->cacheDir();
 
-        if (!is_dir($dir)) {
+        if ($dir === null || !is_dir($dir)) {
             return true;
         }
 
@@ -221,18 +297,54 @@ class XoopsCacheAdapter implements CacheInterface
         return true;
     }
 
-    private function cacheDir(): string
+    /**
+     * Cache directory, or null when no trustworthy one is available (run uncached).
+     */
+    private function cacheDir(): ?string
     {
         if (defined('XOOPS_VAR_PATH')) {
             return XOOPS_VAR_PATH . '/caches/xmf';
         }
 
-        return sys_get_temp_dir() . '/xmf_cache';
+        // On Windows %TEMP% is normally per-account, and planting a symlink needs a
+        // privilege that ordinary accounts do not hold.
+        if (DIRECTORY_SEPARATOR === '\\') {
+            return sys_get_temp_dir() . '/xmf_cache';
+        }
+
+        // The POSIX temp dir is shared by every local account. Use a per-user
+        // directory and refuse it when it is a link or another account owns it:
+        // its owner could plant entry symlinks there. Without ext-posix the owner
+        // cannot be checked, so the file cache stays off.
+        if (!function_exists('posix_geteuid')) {
+            return null;
+        }
+
+        $uid = posix_geteuid();
+        $dir = sys_get_temp_dir() . '/xmf_cache_' . $uid;
+
+        if (!@mkdir($dir, 0700) && !is_dir($dir)) {
+            return null;
+        }
+
+        $stat = @lstat($dir);
+
+        // Must be a real directory, ours, and closed to group/other (0700).
+        if (
+            $stat === false
+            || ($stat['mode'] & 0170000) !== 0040000
+            || $stat['uid'] !== $uid
+            || ($stat['mode'] & 0077) !== 0
+        ) {
+            return null;
+        }
+
+        return $dir;
     }
 
-    private function cacheFilePath(string $key): string
+    private function cacheFilePath(string $dir, string $key): string
     {
-        return $this->cacheDir() . '/' . md5($key) . '.cache';
+        return $dir . '/' . hash('sha256', $key) . '.cache';
     }
 
     private function apcuAvailable(): bool
